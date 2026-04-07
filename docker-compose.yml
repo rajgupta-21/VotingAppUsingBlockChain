@@ -1,0 +1,181 @@
+version: "3.9"
+
+# ── Networks ──────────────────────────────────────────────────────────────────
+networks:
+  internal:
+    driver: bridge
+  external_web:
+    driver: bridge
+
+# ── Volumes ───────────────────────────────────────────────────────────────────
+volumes:
+  mysql_data:
+  redis_data:
+  uploads:
+
+# ── Services ──────────────────────────────────────────────────────────────────
+services:
+  # ── MySQL ───────────────────────────────────────────────────────────────────
+  mysql:
+    image: mysql:8.2
+    restart: unless-stopped
+    networks: [internal]
+    volumes:
+      - mysql_data:/var/lib/mysql
+    deploy:
+      resources:
+        limits:
+          memory: 1g
+        reservations:
+          memory: 512m
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: ${MYSQL_DATABASE}
+      MYSQL_USER: ${MYSQL_USER}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD}
+    ports:
+      - "3306:3306"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "mysqladmin",
+          "ping",
+          "-h",
+          "localhost",
+          "-u",
+          "root",
+          "-p${MYSQL_ROOT_PASSWORD}",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  # ── Redis ────────────────────────────────────────────────────────────────────
+  redis:
+    image: redis:7.2-alpine
+    restart: unless-stopped
+    networks: [internal]
+    volumes:
+      - redis_data:/data
+    command: >
+      redis-server
+      --save 60 1
+      --loglevel warning
+      --requirepass ${REDIS_PASSWORD}
+      --maxmemory 256mb
+      --maxmemory-policy allkeys-lru
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── Hardhat node ─────────────────────────────────────────────────────────────
+  hardhat:
+    build:
+      context: ./blockchain
+      dockerfile: Dockerfile
+      target: runtime
+    restart: unless-stopped
+    networks: [internal]
+    ports:
+      - "8545:8545"
+    healthcheck:
+      test: >-
+        curl -sf -X POST -H 'Content-Type:application/json'
+        -d '{"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":1}'
+        http://localhost:8545
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  # ── Deploy contracts (one-shot job) ──────────────────────────────────────────
+  deployer:
+    build:
+      context: ./blockchain
+      dockerfile: Dockerfile
+      target: runtime
+    networks: [internal]
+    depends_on:
+      hardhat:
+        condition: service_healthy
+    volumes:
+      - ./backend/src/contracts:/app/output/backend
+      - ./frontend/src/lib/contracts:/app/output/frontend
+    environment:
+      DEPLOYER_PRIVATE_KEY: ${DEPLOYER_PRIVATE_KEY}
+      HARDHAT_RPC_URL: http://hardhat:8545
+      OUTPUT_BACKEND_DIR: /app/output/backend
+      OUTPUT_FRONTEND_DIR: /app/output/frontend
+    command: >
+      sh -c "npx hardhat run scripts/deploy.js --network localhost"
+    restart: "no"
+
+  # ── Backend API ───────────────────────────────────────────────────────────────
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      target: runtime
+    restart: unless-stopped
+    networks: [internal, external_web]
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      deployer:
+        condition: service_completed_successfully
+    volumes:
+      - uploads:/tmp/uploads
+      - ./backend/src/contracts:/app/src/contracts:ro
+    environment:
+      NODE_ENV: production
+      PORT: 4000
+      DATABASE_URL: mysql://${MYSQL_USER}:${MYSQL_PASSWORD}@mysql:3306/${MYSQL_DATABASE}
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379
+      BLOCKCHAIN_RPC_URL: http://hardhat:8545
+      SIGNER_PRIVATE_KEY: ${SIGNER_PRIVATE_KEY}
+      BLOCKCHAIN_DEPLOYMENT_PATH: /app/src/contracts/deployment.json
+      JWT_SECRET: ${JWT_SECRET}
+      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET}
+      FRONTEND_URL: ${FRONTEND_URL:-http://localhost:3000}
+    ports:
+      - "4000:4000"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:4000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 20s
+    # Run migrations on startup
+    entrypoint: >
+      sh -c "npx prisma migrate deploy && node dist/index.js"
+
+  # ── Frontend ─────────────────────────────────────────────────────────────────
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      target: runtime
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:4000/api/v1}
+        NEXT_PUBLIC_CHAIN_ID: ${NEXT_PUBLIC_CHAIN_ID:-31337}
+    restart: unless-stopped
+    networks: [internal, external_web]
+    depends_on:
+      backend:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+    ports:
+      - "3000:3000"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3000"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
